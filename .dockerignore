@@ -5,6 +5,7 @@ target/
 .git/
 .github/
 mobile/
+scripts/
 kyc-documents/
 console/node_modules/
 console/dist/
