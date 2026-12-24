@@ -11,7 +11,7 @@ yet expose.
 
 | # | Surface | For | Stack (recommended) | Why this order |
 |---|---------|-----|---------------------|----------------|
-| 1 | **Admin/ops console** | you + future compliance staff | React + Vite + TypeScript SPA, served by Caddy | Unblocks operations (KYC review, blocklist, FX rates, funding) with zero app-store friction; smallest possible scope; exercises the API contract before the customer app locks it in |
+| 1 | **Admin/ops console** | the operator + future compliance staff | React + Vite + TypeScript SPA, served by Caddy | Unblocks operations (KYC review, blocklist, FX rates, funding) with zero app-store friction; smallest possible scope; exercises the API contract before the customer app locks it in |
 | 2 | **Customer wallet app** | end users in Tajikistan | **Native Kotlin + Jetpack Compose, Android-only** (iOS deferred; Swift or KMP when traction demands it) | The actual product |
 | 3 | QR payments, push notifications, iOS release | growth | (extends #2) | Needs #2 shipped + real merchant feedback |
 
@@ -437,7 +437,7 @@ clarity).
 - Backend: `payment-server` on `127.0.0.1:8099` (RATE_LIMIT_MAX high) + Docker
   Postgres/NATS/Redis, exactly the console recipe in the runbook.
 - App: `./gradlew :app:assembleDevDebug` → `adb -s emulator-5554 install -r` →
-  drive on **Pixel_API36**. I can do this entirely headless.
+  drive on **Pixel_API36**. It runs entirely headless.
 - **Correctness core gets JVM unit tests from slice 1**: Money arithmetic/format
   and the PaymentSubmitter state machine (idempotency-key persistence + retry)
   are where a money bug hides — these run without a device. Compose UI tests and

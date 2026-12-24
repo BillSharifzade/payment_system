@@ -8,9 +8,9 @@
 
 ## 0. How to read this document
 
-The previous draft was a good skeleton. This document keeps the good parts (Rust, Postgres, append-only ledger, cryptographic tamper-evidence instead of blockchain, native app) and **fixes or deepens the parts that would have bitten you in production**. Wherever I changed a decision, there is a **"⚠️ Change from initial draft"** note explaining *why*, so you can push back.
+This is the second draft. It keeps the core of the first one (Rust, Postgres, append-only ledger, cryptographic tamper-evidence instead of a blockchain, native app) and changes the parts that would not have held up in production. Where a decision changed, the text says why; §19 lists the changes.
 
-The single most important idea in this whole document:
+The idea everything else follows from:
 
 > **In a payment system, "fast" is worthless if it is ever wrong. Correctness is the feature. Speed is the second feature. We design for correctness first and then make the correct thing fast — never the other way around.**
 
@@ -30,20 +30,20 @@ The single most important idea in this whole document:
 - Card issuing / acquiring with raw PAN handling. (That triggers full PCI-DSS scope — see §1.3. We avoid touching card numbers if we can.)
 - Multi-region active-active across continents. (We design so it's *possible* later, but we don't build it on day one — it's a huge complexity multiplier.)
 
-### 1.3 ⚠️ The reality check the first draft skipped: compliance & licensing
+### 1.3 Compliance & licensing
 This is not optional and it shapes the architecture, so it goes first.
 
-A system that holds and moves other people's money in Tajikistan is a **regulated activity**. Before this is a product (not a prototype), you will need to engage with:
+A system that holds and moves other people's money in Tajikistan is a **regulated activity**. Turning this from a prototype into a product means dealing with:
 
-- **National Bank of Tajikistan (NBT)** — licensing as a payment institution / e-money issuer. They define capital requirements, reporting, and what you're legally allowed to do.
+- **National Bank of Tajikistan (NBT)** — licensing as a payment institution / e-money issuer. They define capital requirements, reporting, and what the operator is legally allowed to do.
 - **KYC (Know Your Customer)** — identity verification on signup. This is a backend subsystem, not an afterthought.
 - **AML / CFT (Anti-Money-Laundering / Counter-Financing of Terrorism)** — transaction monitoring, suspicious-activity reporting, sanctions screening. This is *also* a backend subsystem.
 - **Data residency / data protection** — where user data physically lives may be legally constrained.
-- **PCI-DSS** — *only if* we ever touch raw card data. **Strong recommendation: don't.** Integrate cards via a tokenizing processor so card numbers never enter our servers. This removes the single most expensive compliance burden in payments.
+- **PCI-DSS** — *only if* we ever touch raw card data. We don't: cards go via a tokenizing processor so card numbers never enter our servers. This removes the single most expensive compliance burden in payments.
 
 **Why this is in an engineering doc:** KYC/AML/audit/reporting are not bolt-ons. They are first-class data and first-class code paths. Designing them in from the start is cheap; retrofitting them is a rewrite. The architecture below has explicit homes for them.
 
-> **Decision to confirm with you:** Are we building (a) a wallet / e-money system (users hold balances with us), (b) a payment *rails*/switch (we route between banks), or (c) a merchant payment gateway? The core ledger is similar for all three, but the integrations and licensing differ a lot. **This doc assumes (a) a wallet/e-money model** as the primary case, since that's what "banking app for Tajikistan" implies. Tell me if that's wrong.
+> **Scope:** this is a wallet / e-money system (users hold balances with us), not a payment switch between banks or a merchant gateway. The core ledger would be similar for all three, but the integrations and licensing differ a lot.
 
 ---
 
@@ -62,7 +62,7 @@ A system that holds and moves other people's money in Tajikistan is a **regulate
 
 ## 3. Money representation (get this wrong and nothing else matters)
 
-⚠️ **Change from initial draft:** the first draft listed `rust_decimal` for amounts. We will use **integer minor units** as the canonical representation instead.
+**Change from the initial draft:** the first draft listed `rust_decimal` for amounts. We will use **integer minor units** as the canonical representation instead.
 
 - Store every amount as a **signed 64-bit (or 128-bit) integer count of the currency's smallest unit.**
   - TJS (Somoni) has 100 diram → store `1 TJS` as `100`.
@@ -78,7 +78,7 @@ A `Money` type wraps `{ amount: i128 (minor units), currency: CurrencyCode }` an
 
 ## 4. The ledger: double-entry, not single-entry (the heart of the system)
 
-⚠️ **Biggest change from the initial draft.** The first draft modeled a transaction as `{from_account, to_account, amount}` — a single row describing a movement. That works for a toy, but real financial systems use **double-entry bookkeeping**, and here's why it's worth it:
+**Biggest change from the initial draft.** The first draft modeled a transaction as `{from_account, to_account, amount}` — a single row describing a movement. That works for a toy, but real financial systems use **double-entry bookkeeping**, and here's why it's worth it:
 
 ### 4.1 What double-entry means
 Every transaction is a set of **entries** (postings) against accounts, where **debits equal credits** — the entries sum to exactly zero. Money is never created or destroyed; it only moves between accounts.
@@ -147,7 +147,7 @@ Locking only the specific account rows means unrelated accounts proceed fully in
 - The idempotency record is written in the **same transaction** as the ledger entries, so "did it happen?" and "what was the result?" are never inconsistent.
 
 ### 5.4 Exactly-once across services: the transactional outbox
-⚠️ **Addition.** The first draft had the backend writing to Postgres *and* publishing to NATS. That's a **dual write** — if the DB commit succeeds but the NATS publish fails (or vice versa), you get lost or phantom events. We avoid this with the **outbox pattern**:
+The first draft had the backend writing to Postgres *and* publishing to NATS. That's a **dual write** — if the DB commit succeeds but the NATS publish fails (or vice versa), you get lost or phantom events. We avoid this with the **outbox pattern**:
 
 - Events to publish are written into an `outbox` table **in the same DB transaction** as the business change.
 - A separate relay process reads the outbox and publishes to NATS, marking rows as sent (at-least-once; consumers are idempotent).
@@ -155,15 +155,15 @@ Locking only the specific account rows means unrelated accounts proceed fully in
 
 ---
 
-## 6. "Blockchain?" — the honest answer, refined
+## 6. Tamper evidence instead of a blockchain
 
-The first draft's instinct was right: **you want the cryptographic guarantees of a blockchain, not a blockchain.** I agree and I'll sharpen it, including a way to honor your blockchain interest without paying its costs.
+The system needs **the cryptographic guarantees of a blockchain, not a blockchain.**
 
-### 6.1 What you actually want
-Tamper-**evidence**: if anyone (including a malicious DBA or an attacker who breaches the DB) alters history, it is **detectable and provable**. You do *not* need decentralized consensus — you are the trusted operator. Consensus is what makes blockchains slow; you'd be paying for a property you don't need.
+### 6.1 The property
+Tamper-**evidence**: if anyone (including a malicious DBA or an attacker who breaches the DB) alters history, it is **detectable and provable**. Decentralized consensus is not needed, because there is one trusted operator. Consensus is what makes blockchains slow, and it would pay for a property the system has no use for.
 
-### 6.2 ⚠️ The hidden bottleneck in the first draft's design
-The first draft chained every transaction to the hash of the previous one (`prev_hash = SHA256(previous entry)`). That sounds great but it **serializes all writes globally** — you can only append one transaction at a time across the *entire system*, because each needs the previous one's hash. That caps you at single-writer throughput and directly contradicts the "extremely fast" goal.
+### 6.2 The bottleneck in the first draft
+The first draft chained every transaction to the hash of the previous one (`prev_hash = SHA256(previous entry)`). That **serializes all writes globally** — you can only append one transaction at a time across the *entire system*, because each needs the previous one's hash. That caps you at single-writer throughput and directly contradicts the "extremely fast" goal.
 
 ### 6.3 The fix: asynchronous, batched checkpointing (Merkle anchoring)
 Decouple correctness from cryptographic proof:
@@ -172,10 +172,10 @@ Decouple correctness from cryptographic proof:
 2. **Tamper-evidence path (asynchronous, batched):** a background "sealer" process groups committed transactions into **checkpoints** (e.g., every 200 ms or every N transactions), builds a **Merkle tree** over them, and writes a signed checkpoint record: `{ checkpoint_id, merkle_root, prev_checkpoint_hash, signature (Ed25519), time }`. The *checkpoints* form the hash chain — far fewer of them, so the chain is never the bottleneck.
 3. Any individual transaction can be proven to belong to a checkpoint via a short **Merkle proof**, and checkpoints chain to each other. Altering any historical transaction breaks a Merkle root, which breaks the signed chain — detectable.
 
-### 6.4 Optional public anchoring — your "blockchain, the useful 5%"
-If you want externally-verifiable, "nobody can claim we rewrote history" guarantees: **periodically publish the latest checkpoint Merkle root to a public ledger** (e.g., a public blockchain, or even a notarized public log) — say, hourly. This costs almost nothing (one tiny write per hour), runs entirely off the hot path, and gives you blockchain-grade external auditability without blockchain's latency or throughput penalty. This is the genuinely smart use of a public chain for a payment system, and it's *optional and additive*.
+### 6.4 Optional public anchoring
+If you want externally-verifiable, "nobody can claim we rewrote history" guarantees: **periodically publish the latest checkpoint Merkle root to a public ledger** (e.g., a public blockchain, or even a notarized public log) — say, hourly. This costs almost nothing (one tiny write per hour), runs entirely off the hot path, and gives you blockchain-grade external auditability without blockchain's latency or throughput penalty. It is optional and additive.
 
-**Net:** full tamper-evidence, no throughput penalty, optional public verifiability. This is strictly better than the first draft's design.
+**Net:** full tamper-evidence, no throughput penalty, optional public verifiability.
 
 ### 6.5 As built — what makes the chain trustworthy
 - **Pinned keys.** The verifier never trusts the `public_key` stored next to a signature — that would let anyone with write access re-sign rewritten history with their own key. A checkpoint verifies only under a key in `WORKER_TRUSTED_PUBLIC_KEYS` (plus the current signing key's public half); anything else is `ChainBroken("untrusted signing key")`. Rotation keeps retired public keys in the list.
@@ -234,18 +234,18 @@ Key property: the **API service is stateless** (all state in Postgres/Redis), so
 | Concern | Choice | Notes / changes |
 |---|---|---|
 | Language | **Rust** | Agreed — no GC pauses, memory safety, great concurrency. |
-| HTTP framework | **axum** | ⚠️ Pick **one** and standardize (first draft listed axum *or* actix). axum: tower ecosystem, cleaner middleware story, tokio-native. |
+| HTTP framework | **axum** | Pick **one** and standardize (first draft listed axum *or* actix). axum: tower ecosystem, cleaner middleware story, tokio-native. |
 | Async runtime | **tokio** | Standard. |
 | Middleware | **tower / tower-http** | Rate limit, timeouts, tracing, CORS, circuit breaking. |
 | Database | **PostgreSQL** | ACID, mature, replication, partitioning. Source of truth. |
-| DB access | **sqlx** | Compile-time-checked SQL → kills SQL injection + schema drift. ⚠️ Prefer over an ORM for a ledger; we want to *see* our SQL. |
+| DB access | **sqlx** | Compile-time-checked SQL → kills SQL injection + schema drift. Prefer over an ORM for a ledger; we want to *see* our SQL. |
 | Connection pooling | **PgBouncer** (transaction mode) in front, `sqlx` pool in app | Postgres connections are expensive; pooling is mandatory at scale. |
 | Cache / sessions / rate-limit | **Redis** (`deadpool-redis`) | Sub-ms; never the source of truth for money. |
 | Messaging / async jobs | **NATS (JetStream)** | Lighter than RabbitMQ, persistent streams, good Rust client. |
-| Auth — sessions | **JWT (short-lived access) + opaque refresh tokens** | ⚠️ Refresh tokens are opaque + server-side revocable (pure JWT can't be revoked; that's unacceptable for banking). |
+| Auth — sessions | **JWT (short-lived access) + opaque refresh tokens** | Refresh tokens are opaque + server-side revocable (pure JWT can't be revoked; that's unacceptable for banking). |
 | Password hashing | **Argon2id** | Agreed. |
 | Signing | **Ed25519** (`ed25519-dalek`) | For checkpoint sealing, partner/webhook signatures. |
-| Key management | **HSM / KMS** (cloud KMS, or SoftHSM/Vault to start) | ⚠️ Upgrade from "age/Vault": signing keys must live in an HSM/KMS and never touch app memory in the clear. PCI/financial-grade. |
+| Key management | **HSM / KMS** (cloud KMS, or SoftHSM/Vault to start) | Upgrade from "age/Vault": signing keys must live in an HSM/KMS and never touch app memory in the clear. PCI/financial-grade. |
 | Hashing | **SHA-256 / BLAKE3** | BLAKE3 for speed on the Merkle path. |
 | Observability | **OpenTelemetry + Prometheus + Grafana + Loki/Tempo** | §13. |
 | Migrations | **sqlx migrate** or **refinery** | Versioned, reviewed, forward-only. |
@@ -373,27 +373,27 @@ Notes:
 ### 12.1 Deployment context (decided)
 - **Data residency:** ✅ all data stays **in-country, in a company-owned datacenter** in Tajikistan. This is good for both law and latency (servers next to users).
 - **Hardware:** ✅ **abundant** — a 100+ machine datacenter. Redundancy is not budget-constrained.
-- **Operators:** ⚠️ **exactly one** (you). This is the binding constraint and it drives every choice below.
+- **Operators:** **exactly one**. This is the binding constraint and it drives every choice below.
 
-> **Governing principle: machines are cheap, your attention is not.** Spend hardware freely on redundancy; spend ~zero on manual operations. Everything declarative, immutable, self-healing. One person cannot hand-tend 100 servers — but one person *can* maintain a Git repo that the infrastructure continuously converges to.
+> **Governing principle: machines are cheap, the operator's attention is not.** Spend hardware freely on redundancy; spend ~zero on manual operations. Everything declarative, immutable, self-healing. One person cannot hand-tend 100 servers — but one person *can* maintain a Git repo that the infrastructure continuously converges to.
 
 ### 12.2 The five automation pillars (how one person runs a bank)
 1. **GitOps — Git is the only source of truth for infra.** The desired state of the whole cluster lives in a Git repo; **Argo CD** (or Flux) continuously makes reality match it. You deploy by `git push`. You roll back with `git revert`. No `kubectl apply` by hand, ever.
 2. **Immutable infrastructure.** Nodes are not pets you SSH into and tweak — they're cattle rebuilt from an image. No config drift, no "what did I change on node 37 last March?"
-3. **Self-healing.** Kubernetes reschedules dead pods; Patroni fails the database over automatically; nodes that die are replaced from the same image. The system recovers *without you*.
-4. **Observability-driven ops.** You do not go looking for problems — the system pages *you* (§13), with dashboards that tell you what and where. Alert on symptoms (latency, error rate, replication lag, reconciliation drift), not noise.
-5. **Reproducibility.** Any machine — or the entire cluster — can be wiped and rebuilt from Git + images in minutes. This *is* your disaster recovery story, not a separate one.
+3. **Self-healing.** Kubernetes reschedules dead pods; Patroni fails the database over automatically; nodes that die are replaced from the same image. The system recovers without the operator.
+4. **Observability-driven ops.** Nobody goes looking for problems: the system pages the operator (§13), with dashboards that show what and where. Alert on symptoms (latency, error rate, replication lag, reconciliation drift), not noise.
+5. **Reproducibility.** Any machine — or the entire cluster — can be wiped and rebuilt from Git + images in minutes. This *is* the disaster recovery story, not a separate one.
 
-### 12.3 ⚠️ Changed recommendation: Talos Linux for the Kubernetes tier
-Earlier (when budget/scale was unknown) I suggested "Debian everywhere, Talos later." **With 100 machines and a solo operator, that flips.** At this scale the dominant risk is *config drift and manual toil across many nodes*, and the mitigation for that is immutable + declarative — which is exactly Talos Linux:
+### 12.3 Talos Linux for the Kubernetes tier
+The first plan, before budget and scale were known, was Debian everywhere and Talos later. **With 100 machines and a solo operator, that flips.** At this scale the dominant risk is *config drift and manual toil across many nodes*, and the mitigation for that is immutable + declarative — which is exactly Talos Linux:
 
 - **Talos** is an immutable, minimal, API-managed OS that runs *only* Kubernetes. No SSH, no shell, no package manager — nothing to drift, rot, or be attacked. You manage all nodes through one declarative config.
-- The usual objection ("I can't SSH in to debug") is *mitigated for you* by strong observability (§13) and by the fact that immutable nodes simply break far less. The thing you'd SSH in to fix mostly stops happening.
-- Trade-off: real learning curve. **Fallback if you want a gentler start: k3s on Debian Stable**, then migrate nodes to Talos once comfortable. Same Kubernetes API either way, so this choice is reversible and does not affect application code.
+- The usual objection ("I can't SSH in to debug") is mitigated by strong observability (§13) and by the fact that immutable nodes simply break far less. The things one would SSH in to fix mostly stop happening.
+- Trade-off: real learning curve. **Fallback for a gentler start: k3s on Debian Stable**, migrating nodes to Talos later. Same Kubernetes API either way, so this choice is reversible and does not affect application code.
 
 **Stateful data tiers stay on Debian Stable on dedicated bare metal — NOT in Kubernetes.** Postgres and (Phase 2) TigerBeetle hold the money; they get boring, debuggable, hand-controllable hosts with proper storage. *Stateless in the orchestrator, stateful on bare metal* is the rule.
 
-### 12.4 Physical topology (initial footprint ≈ 20–25 of your 100 machines, room to grow)
+### 12.4 Physical topology (initial footprint ≈ 20–25 of the 100 machines, room to grow)
 Network is segmented into three security zones via VLANs/firewall: **edge → app → data**. Traffic only flows inward through defined choke points.
 
 ```
@@ -438,14 +438,14 @@ Why these specifics:
 - **2 load balancers, not 1** — a single LB is a single point of failure in front of everything. keepalived floats a virtual IP between them; one dies, the other takes the VIP in ~seconds.
 - **3 control-plane / 3 etcd / 3 NATS / 3 Redis / 3 Vault** — odd numbers because quorum-based systems need a majority to make decisions; 3 survives losing 1.
 - **Synchronous Postgres standby** — a transaction isn't acknowledged until it's on two machines, so losing the primary loses **zero** committed money. This is the core of "unkillable" for the data that matters most.
-- **Observability & Vault on separate nodes** — your monitoring must survive the outage it's reporting on, and your secret store must not share a failure domain with the things it unlocks.
+- **Observability & Vault on separate nodes** — monitoring must survive the outage it's reporting on, and the secret store must not share a failure domain with the things it unlocks.
 - **Off-site backup** — a datacenter-level disaster (fire, flood, power) must not be able to destroy the only copy of the ledger. At least one encrypted copy lives in a physically separate location.
 
 ### 12.5 Provisioning & infrastructure-as-code (turning 100 bare machines into the above)
 - **Bare-metal provisioning:** if the DC has a virtualization layer (Proxmox/VMware/OpenStack), drive it with **Terraform/OpenTofu**. If it's raw bare metal, use **PXE/netboot** to auto-install: Talos images for k8s nodes, Debian preseed for data nodes. Goal: *zero hand-installed machines.*
 - **Data-tier host config:** **Ansible** playbooks (Postgres, Patroni, PgBouncer, pgBackRest, kernel tuning) — versioned in Git, idempotent, repeatable.
 - **Kubernetes workloads:** all manifests/Helm charts in Git; **Argo CD** applies them. Nothing manual.
-- **Result:** the entire stack is reconstructable from three Git repos (infra, ansible, k8s-manifests) + the container registry. That reconstructability is your DR plan.
+- **Result:** the entire stack is reconstructable from three Git repos (infra, ansible, k8s-manifests) + the container registry. That reconstructability is the DR plan.
 
 ### 12.6 Container & build strategy
 - Rust → **single static binary** → **distroless or `scratch`** image (typically <20 MB; no shell, no package manager, minimal attack surface, instant cold-start).
@@ -458,20 +458,20 @@ git push ─► CI: fmt · clippy -D warnings · cargo test · proptest · cargo
         ─► build multi-stage image ─► scan (Harbor) ─► push, tagged by commit SHA
         ─► update image tag in GitOps repo ─► Argo CD deploys to STAGING automatically
         ─► run integration + simulation + load tests against staging
-        ─► PRODUCTION deploy requires your manual approval (a Git tag / Argo sync)
+        ─► PRODUCTION deploy requires manual approval (a Git tag / Argo sync)
         ─► rolling deploy, health-gated; auto-rollback on failed health checks
 ```
-Production never deploys without passing every gate **and** your explicit approval — because it's a bank, and you're the only set of eyes. Money-touching code (the `ledger` crate) gets the strictest checks.
+Production never deploys without passing every gate **and** an explicit approval: it's a bank, with one set of eyes. Money-touching code (the `ledger` crate) gets the strictest checks.
 
 ### 12.8 Secrets & keys
 - **HashiCorp Vault** is the in-country stand-in for a cloud KMS (no hyperscaler KMS is available locally). It holds DB credentials, service tokens, and issues short-lived dynamic secrets.
 - **Signing keys** (Ed25519 checkpoint sealing, partner webhooks): *as built, the checkpoint key lives in Vault transit (`deploy/docker-compose.vault.yml`, `WORKER_SIGNER=vault`) and the PKCS#11 signer is ready for a DC HSM.* Originally: held in Vault's transit engine now; **migrate to a physical HSM** appliance in the DC for production — the private key then *never* exists in application memory in cleartext. The DC owning real hardware makes a true HSM realistic, which is a security advantage over cloud.
 - No secret is ever in Git or in an image. Apps fetch secrets from Vault at startup via short-lived tokens.
 
-### 12.9 What this buys you (and the honest cost)
+### 12.9 What this buys, and what it costs
 **Buys:** survive any single machine failure with zero downtime and zero data loss; rebuild any node or the whole cluster from Git; deploy and roll back safely as one person; full audit/observability; a security posture appropriate for money.
 
-**Honest cost:** this is a *real* amount of technology to stand up (Talos, k8s, Patroni, Argo CD, Vault, Harbor, the observability stack). For a solo operator that's weeks of platform work **before** the payment app is in production. Mitigation — we build it in the phased order in §17 and **§12.10**, so you're never blocked waiting for the whole platform; the ledger core gets built and tested in parallel on a laptop/dev box.
+**Cost:** this is a *real* amount of technology to stand up (Talos, k8s, Patroni, Argo CD, Vault, Harbor, the observability stack). For a solo operator that's weeks of platform work **before** the payment app is in production. Mitigation — we build it in the phased order in §17 and **§12.10**, so nothing waits for the whole platform; the ledger core gets built and tested in parallel on a laptop/dev box.
 
 ### 12.10 Phased DevOps rollout (so the platform doesn't block the product)
 - **Dev (now):** everything in **Docker Compose** on one machine — Postgres, Redis, NATS, the Rust service. Fast inner loop. You build and test the entire backend here while the DC platform is being stood up.
@@ -497,7 +497,7 @@ Your "every stat possible" goal maps cleanly to three pillars + analytics:
 
 ## 14. Testing & verification strategy (how we earn trust)
 
-Payments demand more than "I ran it and it worked":
+Payments need more than a passing manual run:
 
 - **Unit tests:** pure domain logic (the `Money` type, entry-balancing, fee math).
 - **Property-based tests (`proptest`):** generate thousands of random transaction sequences and assert invariants always hold — "no balance goes negative," "entries always sum to zero," "total money is conserved."
@@ -552,7 +552,7 @@ payment-backend/
 └── deploy/                   # docker, k8s/nomad, CI
 ```
 
-⚠️ **Change from initial draft:** a **Cargo workspace of crates** instead of one crate with modules. Why: the `money` and `ledger` cores can then have *zero* dependency on HTTP/DB, which (a) keeps them pure and fast to compile/test, (b) makes simulation testing clean, and (c) enforces the layering at the compiler level — `domain` literally *cannot* import `api`.
+**Change from the initial draft:** a **Cargo workspace of crates** instead of one crate with modules. Why: the `money` and `ledger` cores can then have *zero* dependency on HTTP/DB, which (a) keeps them pure and fast to compile/test, (b) makes simulation testing clean, and (c) enforces the layering at the compiler level — `domain` literally *cannot* import `api`.
 
 ---
 
@@ -615,7 +615,7 @@ Status legend: ✅ decided · ⬜ still open.
 
 ---
 
-## 19. Summary of what I changed from the initial draft (so you can challenge me)
+## 19. Changes from the initial draft
 
 | # | Initial draft | This document | Why |
 |---|---|---|---|
